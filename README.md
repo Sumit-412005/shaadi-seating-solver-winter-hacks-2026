@@ -124,7 +124,7 @@ infra                  SAM template, state machine, deployment and test scripts
 You need **Node.js 24 or newer**, npm 10 or newer, and Git. No AWS account is necessary: the local backend keeps its data in memory.
 
 ```bash
-git clone https://github.com/Sumit-412005/shaadi-seating-solver.git
+git clone https://github.com/Sumit-412005/shaadi-seating-solver-winter-hacks-2026.git
 cd shaadi-seating-solver
 npm ci
 ```
