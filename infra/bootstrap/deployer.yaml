@@ -1,0 +1,424 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Shaadi Seating Solver - development identity that deploys and tests the project instead of the root user
+
+# One-time setup by the account owner; the steps are in PROJECT_CONTEXT.md (section 7). The stack is separate
+# from the application, so that the deployer cannot change its own permissions. It contains no password and no
+# access key: the owner sets the password in the console, and "aws login" turns it into temporary credentials.
+#
+# Most resources are limited by their name. An HTTP API and a user pool get a random ID instead, so for them:
+#   - what exists can be changed only if it has the tag Project=ShaadiSeatingSolver (set in infra/template.yaml);
+#   - creating and tagging, when there is no such tag yet, is possible only through CloudFormation. Otherwise
+#     the deployer could put the tag on something of another project and then change it.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedPattern: '[a-z][a-z0-9]{1,9}'
+
+Resources:
+  Deployer:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub shaadi-seating-${Stage}-deployer
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/SignInLocalDevelopmentAccess
+        - !Ref DeployStackPolicy
+        - !Ref DeployServicesPolicy
+        - !Ref TestPolicy
+        - !Ref HostingPolicy
+
+  # The most that any role of the application can do. The deployer can create roles only with this limit, so
+  # creating a role is no way to get more permissions than the deployer has.
+  RuntimeBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub shaadi-seating-${Stage}-boundary
+      Description: Upper limit for the roles of the Shaadi Seating Solver functions
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # There is no action "TransactWriteItems" in IAM: a transaction needs the actions of its members.
+          - Sid: Data
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:BatchWriteItem]
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}
+          - Sid: DataIndexes
+            Effect: Allow
+            Action: dynamodb:Query
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}/index/*
+          - Sid: Workflow
+            Effect: Allow
+            Action: states:StartExecution
+            Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:shaadi-seating-${Stage}-*
+          - Sid: Functions
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:shaadi-seating-${Stage}-*
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/shaadi-seating-${Stage}-*:log-stream:*
+
+  # The stack, its artifacts and the roles of the functions.
+  DeployStackPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub shaadi-seating-${Stage}-deploy-stack
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Stacks
+            Effect: Allow
+            Action:
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:ListChangeSets
+              - cloudformation:CreateStack
+              - cloudformation:UpdateStack
+              - cloudformation:RollbackStack
+              - cloudformation:ContinueUpdateRollback
+              - cloudformation:CancelUpdateStack
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeEvents
+              - cloudformation:DescribeStackResource
+              - cloudformation:DescribeStackResources
+              - cloudformation:ListStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:GetTemplateSummary
+              - cloudformation:TagResource
+              - cloudformation:UntagResource
+            Resource:
+              - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/shaadi-seating-solver-${Stage}/*
+              - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aws-sam-cli-managed-default/*
+          # The names that the SAM CLI gives to its change sets. They get the tags of the stack.
+          - Sid: TagChangeSets
+            Effect: Allow
+            Action: cloudformation:TagResource
+            Resource:
+              - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/samcli-deploy*/*
+              - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/InitialCreation/*
+          - Sid: SamTransform
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+          # They check a text and know no resources.
+          - Sid: TemplateChecks
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary, access-analyzer:ValidatePolicy, states:ValidateStateMachineDefinition]
+            Resource: '*'
+          # The SAM CLI creates this bucket with its own stack. CloudFormation adds a random end to the name.
+          - Sid: ArtifactBucketOfSam
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:ListBucket
+              - s3:GetBucket*
+              - s3:GetEncryptionConfiguration
+              - s3:ListTagsForResource
+              - s3:TagResource
+              - s3:PutBucketPolicy
+              - s3:PutBucketTagging
+              - s3:PutBucketVersioning
+              - s3:PutBucketPublicAccessBlock
+              - s3:PutEncryptionConfiguration
+            Resource: !Sub arn:${AWS::Partition}:s3:::aws-sam-cli-managed-default-*
+          # Only under the "s3_prefix" of infra/samconfig.toml, and never in a bucket of another account.
+          - Sid: ArtifactsOfThisProject
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub arn:${AWS::Partition}:s3:::aws-sam-cli-managed-default-*/shaadi-seating-solver-${Stage}/*
+            Condition:
+              StringEquals:
+                aws:ResourceAccount: !Ref AWS::AccountId
+          # The roles have inline policies only, so managed policies cannot be attached (iam:AttachRolePolicy).
+          - Sid: RolesOnlyWithTheBoundary
+            Effect: Allow
+            Action: [iam:CreateRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:UpdateRole, iam:UpdateAssumeRolePolicy, iam:DeleteRole]
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/shaadi-seating-solver-${Stage}-*
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary: !Ref RuntimeBoundary
+          - Sid: Roles
+            Effect: Allow
+            Action: [iam:GetRole, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:TagRole, iam:UntagRole]
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/shaadi-seating-solver-${Stage}-*
+          - Sid: PassRolesToTheirServices
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/shaadi-seating-solver-${Stage}-*
+            Condition:
+              StringEquals:
+                iam:PassedToService: [lambda.amazonaws.com, states.amazonaws.com]
+          - Sid: ApiGatewayServiceRole
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/ops.apigateway.amazonaws.com/*
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: ops.apigateway.amazonaws.com
+
+  # The services in the stack.
+  DeployServicesPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub shaadi-seating-${Stage}-deploy-services
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Functions
+            Effect: Allow
+            Action:
+              - lambda:Get*
+              - lambda:List*
+              - lambda:CreateFunction
+              - lambda:DeleteFunction
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:PutFunctionEventInvokeConfig
+              - lambda:UpdateFunctionEventInvokeConfig
+              - lambda:DeleteFunctionEventInvokeConfig
+              - lambda:TagResource
+              - lambda:UntagResource
+            Resource:
+              - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:shaadi-seating-${Stage}-*
+          - Sid: CreateHttpApi
+            Effect: Allow
+            Action: [apigateway:POST, apigateway:PUT]
+            Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+          - Sid: ReadHttpApis
+            Effect: Allow
+            Action: apigateway:GET
+            Resource:
+              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
+              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*
+          - Sid: ChangeTheHttpApi
+            Effect: Allow
+            Action: [apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+            Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/Project: ShaadiSeatingSolver
+          # AWS documents only for REST APIs that a new stage counts as tagged because its API is. So this
+          # looks at the tags that the stage itself gets.
+          - Sid: CreateStage
+            Effect: Allow
+            Action: apigateway:POST
+            Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+                aws:RequestTag/Project: ShaadiSeatingSolver
+          # API Gateway asks for this action when a stage is created with tags. The AWS reference does not list
+          # it, and IAM Access Analyzer says that it does not exist; the first deployment failed without it.
+          - Sid: TagNewStage
+            Effect: Allow
+            Action: apigateway:TagResource
+            Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+          - Sid: TagHttpApi
+            Effect: Allow
+            Action: [apigateway:POST, apigateway:PUT, apigateway:DELETE]
+            Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+          - Sid: DataTable
+            Effect: Allow
+            Action: [dynamodb:CreateTable, dynamodb:UpdateTable, dynamodb:UpdateContinuousBackups, dynamodb:Describe*, dynamodb:ListTagsOfResource, dynamodb:GetResourcePolicy, dynamodb:TagResource, dynamodb:UntagResource]
+            Resource:
+              - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}
+              - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}/index/*
+          - Sid: NeverDeleteTheData
+            Effect: Deny
+            Action: [dynamodb:DeleteTable, dynamodb:DeleteBackup, cognito-idp:DeleteUserPool]
+            Resource:
+              - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}
+              - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}/*
+              - !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+          - Sid: Workflow
+            Effect: Allow
+            Action: [states:CreateStateMachine, states:UpdateStateMachine, states:DeleteStateMachine, states:DescribeStateMachine, states:ListStateMachineVersions, states:ListTagsForResource, states:TagResource, states:UntagResource]
+            Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:shaadi-seating-${Stage}-*
+          - Sid: CreateUserPool
+            Effect: Allow
+            Action: cognito-idp:CreateUserPool
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+                aws:RequestTag/Project: ShaadiSeatingSolver
+          - Sid: TagUserPool
+            Effect: Allow
+            Action: [cognito-idp:TagResource, cognito-idp:UntagResource]
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:CalledViaFirst: cloudformation.amazonaws.com
+          - Sid: UserPool
+            Effect: Allow
+            Action:
+              - cognito-idp:DescribeUserPool
+              - cognito-idp:UpdateUserPool
+              - cognito-idp:GetUserPoolMfaConfig
+              - cognito-idp:SetUserPoolMfaConfig
+              - cognito-idp:CreateUserPoolClient
+              - cognito-idp:DescribeUserPoolClient
+              - cognito-idp:UpdateUserPoolClient
+              - cognito-idp:DeleteUserPoolClient
+              - cognito-idp:ListUserPoolClientSecrets
+              - cognito-idp:ListTagsForResource
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/Project: ShaadiSeatingSolver
+          - Sid: LogGroups
+            Effect: Allow
+            Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DeleteRetentionPolicy, logs:GetDataProtectionPolicy, logs:ListTagsForResource, logs:TagResource, logs:UntagResource, logs:FilterLogEvents, logs:GetLogEvents, logs:DescribeLogStreams]
+            Resource:
+              - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/shaadi-seating-${Stage}-*
+              - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/shaadi-seating-${Stage}
+              - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/shaadi-seating-${Stage}:*
+          # What AWS requires to create log groups and to let an HTTP API write access logs into one. These
+          # actions know no resources.
+          - Sid: LogDelivery
+            Effect: Allow
+            Action:
+              - logs:DescribeLogGroups
+              - logs:DescribeIndexPolicies
+              - logs:CreateLogDelivery
+              - logs:GetLogDelivery
+              - logs:UpdateLogDelivery
+              - logs:DeleteLogDelivery
+              - logs:ListLogDeliveries
+              - logs:PutResourcePolicy
+              - logs:DescribeResourcePolicies
+            Resource: '*'
+
+  # "npm run test:dynamodb-aws" and "npm run smoke:aws".
+  TestPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub shaadi-seating-${Stage}-test
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TemporaryTables
+            Effect: Allow
+            Action: [dynamodb:CreateTable, dynamodb:DeleteTable, dynamodb:DescribeTable, dynamodb:TagResource, dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:BatchWriteItem]
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-contract-test-*
+          - Sid: TemporaryTableIndexes
+            Effect: Allow
+            Action: dynamodb:Query
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-contract-test-*/index/*
+          - Sid: FindLeftOverTables
+            Effect: Allow
+            Action: dynamodb:ListTables
+            Resource: '*'
+          - Sid: LookAtStoredData
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:Query]
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shaadi-seating-${Stage}
+          - Sid: TestUsers
+            Effect: Allow
+            Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminSetUserPassword, cognito-idp:AdminInitiateAuth, cognito-idp:AdminDeleteUser]
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/Project: ShaadiSeatingSolver
+          - Sid: Executions
+            Effect: Allow
+            Action: [states:DescribeExecution, states:GetExecutionHistory]
+            Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:shaadi-seating-${Stage}-*
+          - Sid: ListExecutions
+            Effect: Allow
+            Action: states:ListExecutions
+            Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:shaadi-seating-${Stage}-*
+
+  # The web app (AWS Amplify Hosting), without its files. "npm run web:deploy" builds the files and uploads them.
+  # There is no connection to a Git provider, and no role, because Amplify builds nothing here.
+  # The owner creates the app, so that the deployer needs no permission to create, change or delete any app.
+  WebApp:
+    Type: AWS::Amplify::App
+    Properties:
+      Name: !Sub shaadi-seating-${Stage}-web
+      Description: Web app of the Shaadi Seating Solver
+      Platform: WEB
+      # The app has one HTML file, which shows the page that belongs to the address. So every address without a
+      # dot gets this file, with 200. A missing file, such as an old script, still gets 404. The status
+      # 404-200 is not enough: Amplify then adds a slash to the address and answers 404 with the page.
+      CustomRules:
+        - Source: </^[^.]+$/>
+          Target: /index.html
+          Status: '200'
+      CustomHeaders: |
+        customHeaders:
+          - pattern: '**'
+            headers:
+              - key: Strict-Transport-Security
+                value: max-age=31536000
+              - key: X-Content-Type-Options
+                value: nosniff
+              - key: X-Frame-Options
+                value: DENY
+              - key: Referrer-Policy
+                value: strict-origin-when-cross-origin
+      Tags:
+        - Key: Project
+          Value: ShaadiSeatingSolver
+
+  WebAppBranch:
+    Type: AWS::Amplify::Branch
+    Properties:
+      AppId: !GetAtt WebApp.AppId
+      BranchName: main
+      Stage: PRODUCTION
+      EnableAutoBuild: false
+      Tags:
+        - Key: Project
+          Value: ShaadiSeatingSolver
+
+  # "npm run web:deploy": upload a new version of the web app into this one branch, and nothing else in Amplify.
+  HostingPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub shaadi-seating-${Stage}-hosting
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LookAtTheWebApp
+            Effect: Allow
+            Action: amplify:GetApp
+            Resource: !GetAtt WebApp.Arn
+          - Sid: UploadTheWebApp
+            Effect: Allow
+            Action: [amplify:GetBranch, amplify:CreateDeployment, amplify:StartDeployment, amplify:GetJob, amplify:ListJobs]
+            Resource:
+              - !GetAtt WebAppBranch.Arn
+              - !Sub ${WebAppBranch.Arn}/*
+          # The ID and the address of the web app are outputs of this stack. It has no secret outputs.
+          - Sid: ReadTheOutputsOfThisStack
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/shaadi-seating-${Stage}-identity/*
+
+Outputs:
+  WebAppId:
+    Description: ID of the Amplify app
+    Value: !GetAtt WebApp.AppId
+  WebAppUrl:
+    Description: Address of the web app, which is also the parameter WebAppOrigin of the application stack
+    Value: !Sub https://${WebAppBranch.BranchName}.${WebApp.DefaultDomain}
+  DeployerName:
+    Description: Give this user a console password and an MFA device
+    Value: !Ref Deployer

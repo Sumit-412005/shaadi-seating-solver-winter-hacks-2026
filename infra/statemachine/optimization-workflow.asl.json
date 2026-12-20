@@ -1,0 +1,89 @@
+{
+  "Comment": "Optimization of a seating plan. States exchange only IDs, counts and outcome codes; everything else is in DynamoDB. Execution name = job ID.",
+  "QueryLanguage": "JSONata",
+  "StartAt": "LoadAndCheckFeasibility",
+  "States": {
+    "LoadAndCheckFeasibility": {
+      "Type": "Task",
+      "Comment": "Check the event data before any computing time is spent on it.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": { "FunctionName": "${LoadAndCheckFeasibilityFunctionArn}", "Payload": "{% $states.input %}" },
+      "Output": "{% $merge([$states.input, $states.result.Payload]) %}",
+      "TimeoutSeconds": 45,
+      "Retry": [
+        { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Output": "{% $merge([$states.input, {'error': {'Error': $states.errorOutput.Error}}]) %}", "Next": "MarkJobFailed" }],
+      "Next": "IsFeasible"
+    },
+    "IsFeasible": {
+      "Type": "Choice",
+      "Comment": "INFEASIBLE comes only from the proofs of this check. Without a possible plan there is no search.",
+      "Choices": [{ "Condition": "{% $states.input.check = 'FEASIBLE' %}", "Next": "OptimizeAndStagePlan" }],
+      "Default": "FinalizeJob"
+    },
+    "OptimizeAndStagePlan": {
+      "Type": "Task",
+      "Comment": "Compute the plan and store it as STAGING. Repeating it completes a partial write.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": { "FunctionName": "${OptimizeAndStagePlanFunctionArn}", "Payload": "{% $states.input %}" },
+      "Output": "{% $merge([$states.input, $states.result.Payload]) %}",
+      "TimeoutSeconds": 135,
+      "Retry": [
+        { "ErrorEquals": ["PartialWriteError"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 2 },
+        { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Output": "{% $merge([$states.input, {'error': {'Error': $states.errorOutput.Error}}]) %}", "Next": "MarkJobFailed" }],
+      "Next": "IsPlanStaged"
+    },
+    "IsPlanStaged": {
+      "Type": "Choice",
+      "Choices": [{ "Condition": "{% $states.input.solve = 'STAGED' %}", "Next": "VerifyStagedPlan" }],
+      "Default": "FinalizeJob"
+    },
+    "VerifyStagedPlan": {
+      "Type": "Task",
+      "Comment": "Read the stored plan back and validate it. Only a complete and valid plan becomes a DRAFT.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": { "FunctionName": "${VerifyStagedPlanFunctionArn}", "Payload": "{% $states.input %}" },
+      "Output": "{% $merge([$states.input, $states.result.Payload]) %}",
+      "TimeoutSeconds": 75,
+      "Retry": [
+        { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Output": "{% $merge([$states.input, {'error': {'Error': $states.errorOutput.Error}}]) %}", "Next": "MarkJobFailed" }],
+      "Next": "FinalizeJob"
+    },
+    "FinalizeJob": {
+      "Type": "Task",
+      "Comment": "Give the job its final status, with the history entry and, if requested, the activation.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": { "FunctionName": "${FinalizeJobFunctionArn}", "Payload": "{% $states.input %}" },
+      "Output": "{% $merge([$states.input, $states.result.Payload]) %}",
+      "TimeoutSeconds": 45,
+      "Retry": [
+        { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Output": "{% $merge([$states.input, {'error': {'Error': $states.errorOutput.Error}}]) %}", "Next": "MarkJobFailed" }],
+      "End": true
+    },
+    "MarkJobFailed": {
+      "Type": "Task",
+      "Comment": "End the job and abandon its plan. Lambda reports its own time limit as Sandbox.Timedout, which counts as a timeout like that of the state. The cause of the error stays in the logs.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${MarkJobFailedFunctionArn}",
+        "Payload": {
+          "eventId": "{% $states.input.eventId %}",
+          "jobId": "{% $states.input.jobId %}",
+          "error": { "Error": "{% $states.input.error.Error = 'Sandbox.Timedout' ? 'States.Timeout' : $states.input.error.Error %}" }
+        }
+      },
+      "Output": "{% $merge([$states.input, $states.result.Payload]) %}",
+      "TimeoutSeconds": 45,
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 4, "JitterStrategy": "FULL" }],
+      "Next": "JobFailed"
+    },
+    "JobFailed": { "Type": "Fail", "Error": "{% $states.input.error.Error %}", "Cause": "The job was marked as FAILED. The logs of the failed task have the details." }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@shaadi/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@fontsource-variable/instrument-sans": "^5.3.1",
+    "@fontsource/marcellus": "^5.3.1",
+    "@shaadi/domain": "0.1.0",
+    "@shaadi/validator": "0.1.0",
+    "aws-amplify": "^6.22.3",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^8.5.5"
+  }
+}

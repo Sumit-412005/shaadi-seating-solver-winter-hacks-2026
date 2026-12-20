@@ -1,0 +1,22 @@
+# Settings of the SAM CLI for the development stack. Nothing here is secret.
+# Run the commands in this folder, or use the npm scripts in package.json.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "shaadi-seating-solver-dev"
+region = "ap-south-1"
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+resolve_s3 = true
+s3_prefix = "shaadi-seating-solver-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+fail_on_empty_changeset = false
+# After a failed deployment, the working resources stay and the next deployment continues from there.
+# A rollback of the first deployment would leave a stack that has to be deleted.
+disable_rollback = true
+parameter_overrides = "Stage=dev WebAppOrigin=https://main.d2q3x1flukypfm.amplifyapp.com"
+tags = "Project=ShaadiSeatingSolver Environment=development ManagedBy=SAM"

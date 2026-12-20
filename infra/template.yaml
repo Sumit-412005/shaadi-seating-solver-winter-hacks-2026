@@ -1,0 +1,453 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Shaadi Seating Solver - backend (HTTP API, optimization workflow, database, sign-in)
+
+# The design is in ARCHITECTURE.md (sections 5 and 11). Build and deploy with the npm scripts
+# "aws:build" and "aws:deploy"; "sam build" packages the bundles that "build:lambda" writes to infra/dist.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedPattern: '[a-z][a-z0-9]{1,9}'
+    Description: Part of every resource name.
+  WebAppOrigin:
+    Type: String
+    Default: ''
+    AllowedPattern: '(https://[a-z0-9.-]+)?'
+    Description: Address of the deployed web app, which may then call the API from a browser (CORS). The Amplify address in M7. The local web app may always do so.
+  AllowSelfSignUp:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Whether visitors can create accounts. If not, accounts are created with the AWS CLI.
+  LogLevel:
+    Type: String
+    Default: info
+    AllowedValues: [debug, info, warn, error]
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+
+Conditions:
+  AdminCreatesUsers: !Equals [!Ref AllowSelfSignUp, 'false']
+  HasWebApp: !Not [!Equals [!Ref WebAppOrigin, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref DataTable
+        LOG_LEVEL: !Ref LogLevel
+
+Resources:
+  # ---------------------------------------------------------------- Database
+  # It holds the planners' data: it is never deleted or replaced by a deployment.
+  DataTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub shaadi-seating-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection:
+            ProjectionType: ALL
+
+  # ---------------------------------------------------------------- Sign-in
+  # The deployment identity may change only a user pool and an API with the tag Project (infra/bootstrap).
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub shaadi-seating-${Stage}
+      UserPoolTags: { Project: ShaadiSeatingSolver }
+      UserPoolTier: LITE
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: !If [AdminCreatesUsers, true, false]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+
+  # A browser cannot keep a secret, so the client has none. SRP never sends the password to Cognito. The
+  # ADMIN flow works only with AWS credentials; the deployed smoke test uses it.
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
+
+  # ---------------------------------------------------------------- HTTP API
+  # The router in packages/backend knows the 46 routes. Here are only the methods, so no route is defined
+  # twice. OPTIONS has no route on purpose: API Gateway then answers CORS preflights itself, without sign-in.
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub shaadi-seating-${Stage}
+      StageName: $default
+      Tags: { Project: ShaadiSeatingSolver }
+      Auth:
+        DefaultAuthorizer: Cognito
+        Authorizers:
+          Cognito:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${UserPool}
+              audience: [!Ref UserPoolClient]
+      CorsConfiguration:
+        # A list, never a function such as !Split or !Ref: SAM would then drop all other CORS settings, and
+        # API Gateway would create the API without CORS and without an error.
+        AllowOrigins: [http://localhost:5173, !If [HasWebApp, !Ref WebAppOrigin, !Ref AWS::NoValue]]
+        AllowMethods: [GET, POST, PATCH, DELETE]
+        AllowHeaders: [authorization, content-type]
+        ExposeHeaders: [x-request-id]
+        MaxAge: 600
+      # A bound for costs: far above what planners need, and within the concurrency of a new AWS account.
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 25
+        ThrottlingBurstLimit: 50
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","time":"$context.requestTimeEpoch","method":"$context.httpMethod","route":"$context.routeKey","status":"$context.status","latencyMs":"$context.responseLatency","integrationLatencyMs":"$context.integrationLatency","authorizerError":"$context.authorizer.error","integrationError":"$context.integrationErrorMessage"}'
+
+  HttpApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/shaadi-seating-${Stage}
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------- Functions
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-api
+      Description: Every request of the HTTP API
+      CodeUri: dist/api/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 20
+      Role: !GetAtt ApiFunctionRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref ApiFunctionLogGroup }
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref OptimizationWorkflow
+          CLEANUP_FUNCTION_NAME: !Ref CleanupEventFunction
+      Events:
+        Health:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /api/v1/health, Auth: { Authorizer: NONE } }
+        Get:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: '/api/v1/{proxy+}' }
+        Post:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: '/api/v1/{proxy+}' }
+        Patch:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: '/api/v1/{proxy+}' }
+        Delete:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: '/api/v1/{proxy+}' }
+
+  LoadAndCheckFeasibilityFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-load-and-check
+      Description: Workflow task - load the event and check the feasibility
+      CodeUri: dist/workflow/
+      Handler: index.loadAndCheckFeasibility
+      MemorySize: 512
+      Timeout: 30
+      Role: !GetAtt WorkflowTaskRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref WorkflowLogGroup }
+
+  # 1769 MB is one full vCPU. The solver uses one thread, so more memory would not make it faster.
+  OptimizeAndStagePlanFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-optimize-and-stage
+      Description: Workflow task - compute the plan and store it as STAGING
+      CodeUri: dist/workflow/
+      Handler: index.optimizeAndStagePlan
+      MemorySize: 1769
+      Timeout: 120
+      Role: !GetAtt PlanWriterRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref WorkflowLogGroup }
+
+  VerifyStagedPlanFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-verify-staged-plan
+      Description: Workflow task - validate the stored plan
+      CodeUri: dist/workflow/
+      Handler: index.verifyStagedPlan
+      MemorySize: 1024
+      Timeout: 60
+      Role: !GetAtt WorkflowTaskRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref WorkflowLogGroup }
+
+  FinalizeJobFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-finalize-job
+      Description: Workflow task - final status of the job, optional activation
+      CodeUri: dist/workflow/
+      Handler: index.finalizeJob
+      # The activation validates the complete plan again, so it needs more than a status update.
+      MemorySize: 512
+      Timeout: 30
+      Role: !GetAtt WorkflowTaskRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref WorkflowLogGroup }
+
+  MarkJobFailedFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-mark-job-failed
+      Description: Workflow task - end a job whose workflow broke off
+      CodeUri: dist/workflow/
+      Handler: index.markJobFailed
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt PlanWriterRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref WorkflowLogGroup }
+
+  CleanupEventFunction:
+    Type: AWS::Serverless::Function
+    Metadata: { SkipBuild: true }
+    Properties:
+      FunctionName: !Sub shaadi-seating-${Stage}-cleanup-event
+      Description: Delete the records of an event in the background
+      CodeUri: dist/cleanup/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 300
+      Role: !GetAtt CleanupFunctionRole.Arn
+      LoggingConfig: { LogFormat: JSON, LogGroup: !Ref CleanupFunctionLogGroup }
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/shaadi-seating-${Stage}-api
+      RetentionInDays: !Ref LogRetentionDays
+
+  # One group for all five tasks, so that one search by job ID shows the whole run.
+  WorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/shaadi-seating-${Stage}-workflow
+      RetentionInDays: !Ref LogRetentionDays
+
+  CleanupFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/shaadi-seating-${Stage}-cleanup-event
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------- Workflow
+  # Standard type: every job keeps an execution history for 90 days, so no second log is needed. It has no
+  # time limit of its own, because such a limit would skip MarkJobFailed; every state has one instead.
+  OptimizationWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub shaadi-seating-${Stage}-optimization
+      Type: STANDARD
+      DefinitionUri: statemachine/optimization-workflow.asl.json
+      DefinitionSubstitutions:
+        LoadAndCheckFeasibilityFunctionArn: !GetAtt LoadAndCheckFeasibilityFunction.Arn
+        OptimizeAndStagePlanFunctionArn: !GetAtt OptimizeAndStagePlanFunction.Arn
+        VerifyStagedPlanFunctionArn: !GetAtt VerifyStagedPlanFunction.Arn
+        FinalizeJobFunctionArn: !GetAtt FinalizeJobFunction.Arn
+        MarkJobFailedFunctionArn: !GetAtt MarkJobFailedFunction.Arn
+      Role: !GetAtt OptimizationWorkflowRole.Arn
+
+  # ---------------------------------------------------------------- Permissions
+  # One role per kind of work, each with exactly the actions that its code uses. DynamoDB authorizes a
+  # transaction by the actions inside it. The permissions boundary comes from infra/bootstrap/deployer.yaml:
+  # whatever a role here is given, it cannot go beyond this project.
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/shaadi-seating-${Stage}-boundary
+      AssumeRolePolicyDocument: &LambdaTrust
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Data
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:BatchWriteItem]
+                Resource: !GetAtt DataTable.Arn
+              - Sid: EventsOfAnOwner
+                Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub ${DataTable.Arn}/index/GSI1
+              - Sid: StartWorkflow
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref OptimizationWorkflow
+              - Sid: StartCleanup
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt CleanupEventFunction.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ApiFunctionLogGroup}:log-stream:*
+
+  WorkflowTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/shaadi-seating-${Stage}-boundary
+      AssumeRolePolicyDocument: *LambdaTrust
+      Policies:
+        - PolicyName: workflow-task
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Data
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+                Resource: !GetAtt DataTable.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkflowLogGroup}:log-stream:*
+
+  # The tasks that write or delete the seats of a plan: OptimizeAndStagePlan and MarkJobFailed.
+  PlanWriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/shaadi-seating-${Stage}-boundary
+      AssumeRolePolicyDocument: *LambdaTrust
+      Policies:
+        - PolicyName: plan-writer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Data
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem, dynamodb:BatchWriteItem]
+                Resource: !GetAtt DataTable.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkflowLogGroup}:log-stream:*
+
+  CleanupFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/shaadi-seating-${Stage}-boundary
+      AssumeRolePolicyDocument: *LambdaTrust
+      Policies:
+        - PolicyName: cleanup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Data
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchWriteItem]
+                Resource: !GetAtt DataTable.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CleanupFunctionLogGroup}:log-stream:*
+
+  OptimizationWorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/shaadi-seating-${Stage}-boundary
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:shaadi-seating-${Stage}-optimization' }
+      Policies:
+        - PolicyName: run-tasks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt LoadAndCheckFeasibilityFunction.Arn
+                  - !GetAtt OptimizeAndStagePlanFunction.Arn
+                  - !GetAtt VerifyStagedPlanFunction.Arn
+                  - !GetAtt FinalizeJobFunction.Arn
+                  - !GetAtt MarkJobFailedFunction.Arn
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the API (VITE_API_URL)
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/api/v1
+  UserPoolId:
+    Description: VITE_USER_POOL_ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: VITE_USER_POOL_CLIENT_ID
+    Value: !Ref UserPoolClient
+  TableName:
+    Value: !Ref DataTable
+  StateMachineArn:
+    Value: !Ref OptimizationWorkflow
+  ApiLogGroup:
+    Value: !Ref HttpApiLogGroup
+  WorkflowLogGroupName:
+    Value: !Ref WorkflowLogGroup
+  ApiFunctionLogGroupName:
+    Value: !Ref ApiFunctionLogGroup

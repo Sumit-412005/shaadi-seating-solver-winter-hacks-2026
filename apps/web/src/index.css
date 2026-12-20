@@ -1,0 +1,82 @@
+@import 'tailwindcss';
+@import '@fontsource/marcellus/latin-400.css';
+@import '@fontsource-variable/instrument-sans/wght.css';
+
+@theme {
+  --font-sans: 'Instrument Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Marcellus', ui-serif, Georgia, serif;
+
+  --color-canvas: #f4f6f4;
+  --color-surface: #ffffff;
+  --color-line: #dde3de;
+  --color-line-strong: #86948c;
+  --color-ink: #17231e;
+  --color-ink-soft: #46554e;
+  --color-ink-faint: #5f6d66;
+
+  --color-brand-50: #eef7f3;
+  --color-brand-100: #d7ebe3;
+  --color-brand-200: #a9d3c4;
+  --color-brand-500: #1f8069;
+  --color-brand-600: #14705b;
+  --color-brand-700: #0f5c4a;
+  --color-brand-800: #0d4a3d;
+  --color-brand-900: #0b3b31;
+  --color-gold: #e0a63a;
+
+  /* Zones and needs. Each is always shown with an icon and a text as well. */
+  --color-warm-50: #fdf2e1;
+  --color-warm-600: #c2620a;
+  --color-warm-800: #7a4006;
+  --color-cold-50: #e6f1fa;
+  --color-cold-600: #3577ab;
+  --color-cold-800: #1d4f7c;
+  --color-plain-50: #edf0ee;
+  --color-wheel-50: #edeafb;
+  --color-wheel-600: #6353c4;
+  --color-wheel-800: #43379a;
+
+  --color-good-50: #e6f5eb;
+  --color-good-700: #17693a;
+  --color-bad-50: #fdecea;
+  --color-bad-600: #c5352a;
+  --color-bad-800: #8f1f16;
+  --color-note-50: #fdf6e3;
+  --color-note-800: #6b4c05;
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-canvas font-sans text-[15px] leading-normal text-ink antialiased;
+  }
+  button:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand-600);
+    outline-offset: 2px;
+  }
+  dialog::backdrop {
+    background: rgb(11 30 25 / 0.45);
+  }
+  dialog:focus-visible {
+    outline: none;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
